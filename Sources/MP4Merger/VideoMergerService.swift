@@ -1,11 +1,41 @@
 import Foundation
 import AVFoundation
 
+private final class UncheckedBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) {
+        self.value = value
+    }
+}
+
+private final class ThreadSafeDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func utf8String() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}
+
 final class VideoMergerService: @unchecked Sendable {
     private let lock = NSLock()
     private var activeExportSession: AVAssetExportSession?
     private var activeProcess: Process?
     private var isCancelled = false
+
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
 
     static func findFFmpegPath() -> String? {
         let candidates = [
@@ -18,7 +48,6 @@ final class VideoMergerService: @unchecked Sendable {
                 return path
             }
         }
-        // Fallback: check PATH via /usr/bin/env which
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
         process.arguments = ["ffmpeg"]
@@ -44,11 +73,10 @@ final class VideoMergerService: @unchecked Sendable {
     }
 
     func cancel() {
-        lock.lock()
-        isCancelled = true
-        let session = activeExportSession
-        let process = activeProcess
-        lock.unlock()
+        let (session, process) = withStateLock { () -> (AVAssetExportSession?, Process?) in
+            isCancelled = true
+            return (activeExportSession, activeProcess)
+        }
 
         session?.cancelExport()
         if let process, process.isRunning {
@@ -66,11 +94,11 @@ final class VideoMergerService: @unchecked Sendable {
             throw MergeError.insufficientFiles
         }
 
-        lock.lock()
-        isCancelled = false
-        activeExportSession = nil
-        activeProcess = nil
-        lock.unlock()
+        withStateLock {
+            isCancelled = false
+            activeExportSession = nil
+            activeProcess = nil
+        }
 
         switch engine {
         case .avFoundation:
@@ -134,7 +162,6 @@ final class VideoMergerService: @unchecked Sendable {
             }
 
             currentTime = CMTimeAdd(currentTime, duration)
-            // First 10% of progress is composition assembly
             onProgress(Double(index + 1) / Double(items.count) * 0.1)
         }
 
@@ -157,19 +184,21 @@ final class VideoMergerService: @unchecked Sendable {
         exportSession.outputFileType = outputFileType(for: outputURL)
         exportSession.shouldOptimizeForNetworkUse = true
 
-        lock.lock()
-        activeExportSession = exportSession
-        lock.unlock()
+        let sessionBox = UncheckedBox(exportSession)
+
+        withStateLock {
+            activeExportSession = exportSession
+        }
 
         defer {
-            lock.lock()
-            activeExportSession = nil
-            lock.unlock()
+            withStateLock {
+                activeExportSession = nil
+            }
         }
 
         let progressTask = Task.detached(priority: .utility) {
             while !Task.isCancelled {
-                let rawProgress = Double(exportSession.progress)
+                let rawProgress = Double(sessionBox.value.progress)
                 let scaled = 0.1 + (rawProgress * 0.9)
                 onProgress(min(max(scaled, 0.1), 0.99))
                 try? await Task.sleep(nanoseconds: 100_000_000)
@@ -181,18 +210,19 @@ final class VideoMergerService: @unchecked Sendable {
         }
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            exportSession.exportAsynchronously {
-                switch exportSession.status {
+            sessionBox.value.exportAsynchronously {
+                let session = sessionBox.value
+                switch session.status {
                 case .completed:
                     onProgress(1.0)
                     continuation.resume()
                 case .cancelled:
                     continuation.resume(throwing: MergeError.cancelled)
                 case .failed:
-                    let message = exportSession.error?.localizedDescription ?? "Unknown export error"
+                    let message = session.error?.localizedDescription ?? "Unknown export error"
                     continuation.resume(throwing: MergeError.exportFailed(message))
                 default:
-                    continuation.resume(throwing: MergeError.exportFailed("Status tidak terduga: \(exportSession.status.rawValue)"))
+                    continuation.resume(throwing: MergeError.exportFailed("Status tidak terduga: \(session.status.rawValue)"))
                 }
             }
         }
@@ -265,8 +295,7 @@ final class VideoMergerService: @unchecked Sendable {
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
 
-            var stderrBuffer = Data()
-            let bufferLock = NSLock()
+            let stderrBuffer = ThreadSafeDataBuffer()
 
             stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
@@ -287,19 +316,17 @@ final class VideoMergerService: @unchecked Sendable {
             stderrPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
                 guard !data.isEmpty else { return }
-                bufferLock.lock()
                 stderrBuffer.append(data)
-                bufferLock.unlock()
             }
 
             process.terminationHandler = { proc in
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
 
-                self.lock.lock()
-                let wasCancelled = self.isCancelled
-                self.activeProcess = nil
-                self.lock.unlock()
+                let wasCancelled = self.withStateLock { () -> Bool in
+                    self.activeProcess = nil
+                    return self.isCancelled
+                }
 
                 if wasCancelled {
                     try? FileManager.default.removeItem(at: outputURL)
@@ -311,9 +338,7 @@ final class VideoMergerService: @unchecked Sendable {
                     onProgress(1.0)
                     continuation.resume()
                 } else {
-                    bufferLock.lock()
-                    let errorOutput = String(data: stderrBuffer, encoding: .utf8) ?? ""
-                    bufferLock.unlock()
+                    let errorOutput = stderrBuffer.utf8String()
                     let lastLines = errorOutput
                         .split(separator: "\n")
                         .suffix(4)
@@ -324,24 +349,22 @@ final class VideoMergerService: @unchecked Sendable {
                 }
             }
 
-            self.lock.lock()
-            self.activeProcess = process
-            self.lock.unlock()
+            self.withStateLock {
+                self.activeProcess = process
+            }
 
             do {
                 try process.run()
             } catch {
-                self.lock.lock()
-                self.activeProcess = nil
-                self.lock.unlock()
+                self.withStateLock {
+                    self.activeProcess = nil
+                }
                 continuation.resume(throwing: MergeError.ffmpegFailed(error.localizedDescription))
             }
         }
     }
 
     private func checkCancelled() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isCancelled
+        withStateLock { isCancelled }
     }
 }

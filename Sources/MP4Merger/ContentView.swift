@@ -3,7 +3,6 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @ObservedObject var viewModel: MergerViewModel
-    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,7 +31,7 @@ struct ContentView: View {
             footerControls
         }
         .frame(minWidth: 740, minHeight: 540)
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+        .onDrop(of: [.fileURL], isTargeted: $viewModel.isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
     }
@@ -98,16 +97,16 @@ struct ContentView: View {
                     .strokeBorder(
                         style: StrokeStyle(lineWidth: 2, dash: [8, 6])
                     )
-                    .foregroundStyle(isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.4))
+                    .foregroundStyle(viewModel.isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.4))
                     .background(
                         RoundedRectangle(cornerRadius: 16)
-                            .fill(isDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
+                            .fill(viewModel.isDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
                     )
 
                 VStack(spacing: 12) {
                     Image(systemName: "arrow.down.doc.fill")
                         .font(.system(size: 44))
-                        .foregroundStyle(isDropTargeted ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(viewModel.isDropTargeted ? Color.accentColor : Color.secondary)
 
                     Text("Seret & lepas file MP4 ke sini")
                         .font(.title3.weight(.semibold))
@@ -172,7 +171,7 @@ struct ContentView: View {
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
             .overlay {
-                if isDropTargeted {
+                if viewModel.isDropTargeted {
                     RoundedRectangle(cornerRadius: 8)
                         .strokeBorder(Color.accentColor, lineWidth: 3)
                         .background(Color.accentColor.opacity(0.08))

@@ -10,6 +10,7 @@ final class MergerViewModel: ObservableObject {
     @Published var isFFmpegAvailable: Bool = false
     @Published var ffmpegPath: String?
     @Published var isMerging: Bool = false
+    @Published var isDropTargeted: Bool = false
     @Published var progress: Double = 0.0
     @Published var errorMessage: String?
     @Published var lastOutputURL: URL?
@@ -228,15 +229,16 @@ final class MergerViewModel: ObservableObject {
 
         let startTime = Date()
 
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 try await service.merge(
                     items: currentItems,
                     outputURL: outputURL,
                     engine: currentEngine
-                ) { [weak self] newProgress in
+                ) { [weak viewModel = self] newProgress in
                     Task { @MainActor in
-                        self?.progress = newProgress
+                        viewModel?.progress = newProgress
                     }
                 }
 
