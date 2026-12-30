@@ -1,0 +1,18 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "MP4Merger",
+    platforms: [
+        .macOS(.v13)
+    ],
+    products: [
+        .executable(name: "MP4Merger", targets: ["MP4Merger"])
+    ],
+    targets: [
+        .executableTarget(
+            name: "MP4Merger",
+            path: "Sources/MP4Merger"
+        )
+    ]
+)
